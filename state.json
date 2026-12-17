@@ -1,9 +1,9 @@
 {
   "imSyncKey": 17541,
-  "updated": "2026-12-17T18:24:28.199Z",
+  "updated": "2026-12-17T18:31:44.314Z",
   "got": 0,
   "ripe": 0,
-  "hostAlive": true,
+  "hostAlive": false,
   "forceCloudUntil": 0,
   "lastDieNotice": 1797488322598
 }
