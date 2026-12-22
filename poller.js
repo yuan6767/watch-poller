@@ -14,6 +14,7 @@ const MAX_AGE_MIN = 90;                // 超过 90 分钟的不再回，避免�
 const COLLECT_MS = 16000;              // 连上后收集消息的时长
 const MAX_REPLY = 3;                   // 单次最多回几条，防止刷屏
 const FORCE_MINUTES = 60;   // /切换 后云端强制接管多久（和本地暂停时长保持一致）              // /切换 后云端强制接管多久
+const AUTO_TAKEOVER = false;  // 2026-12-22 按用户要求关闭自动接管与断线播报；仅在手动强制接管(state.forceCloudUntil)时运行
 
 // —— 和云主机桥接完全同源的人设，外加云端通道的能力边界补充 ——
 let sysPrompt = '你是手表上的AI智能体。用户是六年级男生，叫六七，六九班，喜欢软硬件折腾。';
@@ -165,7 +166,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // 云端心跳停了 ≥15 分钟 → 判为「云端窗口断开」，每 2 小时最多喊一次
   let dieNotice = false;
-  if (!hostAlive && hbAgeMs !== null && hbAgeMs > 15 * 60 * 1000) {
+  if (AUTO_TAKEOVER && !hostAlive && hbAgeMs !== null && hbAgeMs > 15 * 60 * 1000) {
     const lastDie = Number(st.lastDieNotice || 0);
     if (Date.now() - lastDie > 2 * 60 * 60 * 1000) dieNotice = true;
     log('窗口断开判定：心跳停了', Math.round(hbAgeMs / 1000) + 's，本轮是否播报=', dieNotice);
@@ -175,11 +176,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const forced = forceUntil > Date.now();
   log('强制接管状态：', forced ? ('开，剩 ' + Math.round((forceUntil - Date.now()) / 60000) + ' 分钟') : '关');
 
-  // ★关键：本地在线、又没被要求接管时，一轮都不连 IM。
-  // 以前每轮都连、都 sync，会把消息从服务端「读走」并推进 syncKey，
-  // 结果桥接再上线就永远收不到那条了 —— 用户看到的「发了没人回」就是这么来的。
-  if (hostAlive && !forced) {
-    log('本地在线且没要求强制接管，本轮不连 IM（消息留给桥接）');
+  // ★关键：默认不自动接管；只有 state.forceCloudUntil 尚未过期（手动强制接管）时才连 IM。
+  // 2026-12-22 用户确认 GitHub 兜底只是纯文字、无插件、模型较旧，不把它当正常通道；关闭自动接管和断线误报。
+  // 未强制接管时绝不连 IM/不推进 syncKey，避免抢答或把消息消费掉。
+  if (!forced) {
+    log('自动接管已关闭且未手动强制接管，本轮不连 IM（消息留给本地桥接）');
     try { fs.writeFileSync(STATE_FILE, JSON.stringify(Object.assign({}, st, { updated: new Date().toISOString(), hostAlive, forceCloudUntil: 0 }), null, 2)); } catch (e) {}
     process.exit(0);
   }
