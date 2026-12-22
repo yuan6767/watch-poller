@@ -4,6 +4,7 @@
 const fs = require('fs');
 const https = require('https');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const { ImClient } = require('./lib/im');
 
 const USER_IM_ID = 211719271;          // 手表端（唯一要服务的对象）
@@ -14,7 +15,10 @@ const MAX_AGE_MIN = 90;                // 超过 90 分钟的不再回，避免�
 const COLLECT_MS = 16000;              // 连上后收集消息的时长
 const MAX_REPLY = 3;                   // 单次最多回几条，防止刷屏
 const FORCE_MINUTES = 60;   // /切换 后云端强制接管多久（和本地暂停时长保持一致）              // /切换 后云端强制接管多久
-const AUTO_TAKEOVER = false;  // 2026-12-22 按用户要求关闭自动接管与断线播报；仅在手动强制接管(state.forceCloudUntil)时运行
+const AUTO_TAKEOVER = false;  // 2026-12-22 用户确认 GitHub 只做“通报”，不自动接管聊天；仅手动强制接管(state.forceCloudUntil)时才连 IM 回话
+const OFFLINE_FIRST_MIN = 15;  // 掉线满 15 分钟：第一次通报（说清最后心跳时间和断了多久）
+const OFFLINE_LEVEL2_MIN = 120; // 掉线满 2 小时：第二次通报（换一种更严肃的说法）
+const OFFLINE_LEVEL3_MIN = 720; // 掉线满 12 小时：第三次通报（可能真故障）
 
 // —— 和云主机桥接完全同源的人设，外加云端通道的能力边界补充 ——
 let sysPrompt = '你是手表上的AI智能体。用户是六年级男生，叫六七，六九班，喜欢软硬件折腾。';
@@ -125,6 +129,56 @@ async function askAI(text) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// —— 仅通报、不接管：用独立播报账号把断线/恢复情况发到手表 ——
+function cnHm(ms) {
+  const d = new Date(Number(ms) + 8 * 3600 * 1000);
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function fmtDuration(ms) {
+  const mins = Math.max(1, Math.round(ms / 60000));
+  if (mins < 60) return `${mins} 分钟`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+}
+
+function buildOfflineNotice(level, { bridgeOk, since, dur, hbTsMs, now }) {
+  const d = fmtDuration(dur);
+  const from = cnHm(since);
+  const last = cnHm(hbTsMs);
+  if (!bridgeOk) {
+    if (level === 1) return `⚠️ 云主机还在，但桥接掉线了：从 ${from} 起大约 ${d}没恢复正常。可能它在自修，先别急，恢复了再跟你说。`;
+    if (level === 2) return `⚠️ 云主机的桥接还没恢复：已经约 ${d}（从 ${from} 算起）。这次掉得有点久，不像普通重连；GitHub 这边只能先给你报个信。`;
+    return `⚠️ 云主机桥接已失联约 ${d}（从 ${from} 算起）。这不像小卡顿，可能故障比较严重，先告诉你一声。`;
+  }
+  if (level === 1) return `⚠️ 云主机暂时掉线：最后一次心跳是 ${last}，到 ${cnHm(now)} 大约断了 ${d}。不算久，可能正在重启或自动修复，先别急，恢复了再报平安。`;
+  if (level === 2) return `⚠️ 云主机还没回来：最后一次心跳是 ${last}，已经离线约 ${d}。这次断得有点久，可能重启卡住了；GitHub 这边只能先给你报个信。`;
+  return `⚠️ 云主机失联挺久了：最后一次心跳是 ${last}，到现在约 ${d}。这不像普通的每小时重启，可能真出故障了；先告诉你一声。`;
+}
+
+function sendNotice(msg) {
+  if (process.env.NOTIFY_DRY_RUN === '1') {
+    log('DRY_RUN 通报内容', JSON.stringify(msg));
+    return { ok: true, dry: true };
+  }
+  try {
+    const out = execFileSync(process.execPath, ['scripts/die-notice.js'], {
+      cwd: __dirname,
+      env: Object.assign({}, process.env, { MSG: msg }),
+      encoding: 'utf8',
+      timeout: 90000,
+    });
+    log('通报已发', String(out || '').trim().replace(/\s+/g, ' ').slice(0, 160));
+    return { ok: true };
+  } catch (e) {
+    log('通报发送失败', e.message, String(e.stdout || '').trim().slice(0, 120), String(e.stderr || '').trim().slice(0, 120));
+    return { ok: false };
+  }
+}
+
 (async () => {
   const cfgRaw = process.env.IM_CONFIG_JSON || '';
   if (!cfgRaw) { log('缺少 IM_CONFIG_JSON'); process.exit(1); }
@@ -134,10 +188,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const st = loadState();
   cfg.imSyncKey = Number(process.env.FORCE_SYNC_KEY || st.imSyncKey || cfg.imSyncKey || 0);
 
-  // 云主机心跳：新鲜 → 云主机在线 → 只消费不回复，避免重复答话
-  // 例外：用户发过 /切换，forceCloudUntil 未过期 → 不管云主机活不活都由云端接
+  // 云主机心跳：新鲜且 bridge=true → 云主机在线
+  // 例外：用户发过 /切换，forceCloudUntil 未过期 → 不管云主机活不活都由云端手工接管
   let hostAlive = false;
+  let hbReadOk = false;
+  let hbTsMs = null;
   let hbAgeMs = null;
+  let bridgeOk = false;
   const hbUrl = process.env.HOST_HB_URL || '';
   const gtoken = (process.env.GITHUB_TOKEN || '').trim();
   if (hbUrl && gtoken) {
@@ -151,37 +208,77 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     if (r.status === 200) {
       try {
         const j = JSON.parse(r.d);
-        const age = Date.now() - new Date(j.ts).getTime();
+        const ts = new Date(j.ts).getTime();
+        if (Number.isFinite(ts)) { hbTsMs = ts; hbReadOk = true; }
+        const age = Date.now() - ts;
         hbAgeMs = Number.isFinite(age) ? age : null;
         // 心跳里的 bridge 字段必须为 true 才算在线：容器活着但桥接死了时，
-        // hb_push 仍会每 5 分钟刷新 ts，只看时间会让 GitHub 永远不接管。
-        const bridgeOk = j.bridge !== false;
-        hostAlive = Number.isFinite(age) && age < 7 * 60 * 1000 && bridgeOk;
-        log('云主机心跳距今', Math.round(age / 1000) + 's，bridge=' + (bridgeOk ? 'true' : 'false') + '，在线=', hostAlive);
+        // hb_push 仍会每 5 分钟刷新 ts，只看时间会误判在线。
+        bridgeOk = j.bridge !== false;
+        hostAlive = hbReadOk && age < 7 * 60 * 1000 && bridgeOk;
+        log('云主机心跳距今', Math.round(age / 1000) + 's，bridge=' + (bridgeOk ? 'true' : 'false') + '，在线=', hostAlive, '最后心跳=', hbTsMs ? new Date(hbTsMs).toISOString() : '?');
       } catch (e) { log('心跳解析失败', e.message); }
     } else {
       log('心跳读失败', r.status, String(r.d).slice(0, 80));
     }
   }
 
-  // 云端心跳停了 ≥15 分钟 → 判为「云端窗口断开」，每 2 小时最多喊一次
-  let dieNotice = false;
-  if (AUTO_TAKEOVER && !hostAlive && hbAgeMs !== null && hbAgeMs > 15 * 60 * 1000) {
-    const lastDie = Number(st.lastDieNotice || 0);
-    if (Date.now() - lastDie > 2 * 60 * 60 * 1000) dieNotice = true;
-    log('窗口断开判定：心跳停了', Math.round(hbAgeMs / 1000) + 's，本轮是否播报=', dieNotice);
-  }
-
   let forceUntil = Number(st.forceCloudUntil || 0);
   const forced = forceUntil > Date.now();
   log('强制接管状态：', forced ? ('开，剩 ' + Math.round((forceUntil - Date.now()) / 60000) + ' 分钟') : '关');
 
-  // ★关键：默认不自动接管；只有 state.forceCloudUntil 尚未过期（手动强制接管）时才连 IM。
-  // 2026-12-22 用户确认 GitHub 兜底只是纯文字、无插件、模型较旧，不把它当正常通道；关闭自动接管和断线误报。
-  // 未强制接管时绝不连 IM/不推进 syncKey，避免抢答或把消息消费掉。
+  // ★关键：默认不自动接管、不连 IM 回话；只在手动强制接管(state.forceCloudUntil)时才连 IM。
+  // GitHub 只负责按心跳情况发“通报”：断线满 15 分钟说清最后心跳和断了多久，满 2 小时、12 小时换不同说法，恢复时报平安。
+  // 通报走 scripts/die-notice.js（独立播报账号），不拉消息、不推进 syncKey，不影响本地桥接。
   if (!forced) {
+    const now = Date.now();
+    const nextState = Object.assign({}, st, { updated: new Date().toISOString(), hostAlive, forceCloudUntil: 0 });
+    if (hbReadOk) {
+      const prevLevel = Number(st.offlineNoticeLevel || 0);
+      if (hostAlive) {
+        if (prevLevel > 0) {
+          const since = Number(st.offlineStartAt || 0) || hbTsMs;
+          const dur = Math.max(60000, now - since);
+          const msg = `✅ 云主机回来了：刚才大约断了 ${fmtDuration(dur)}（从 ${cnHm(since)} 算起），现在心跳已恢复，桥接在线。`;
+          const sent = sendNotice(msg);
+          if (sent.ok) {
+            log('已发恢复通报', JSON.stringify(msg));
+            nextState.offlineStartAt = 0;
+            nextState.offlineNoticeLevel = 0;
+            nextState.lastOfflineRecoveredAt = now;
+          }
+        } else {
+          nextState.offlineStartAt = 0;
+        }
+      } else {
+        const since = Number(st.offlineStartAt || 0) || (bridgeOk ? hbTsMs : now);
+        const dur = Math.max(0, now - since);
+        const mins = dur / 60000;
+        let level = 0;
+        if (mins >= OFFLINE_LEVEL3_MIN) level = 3;
+        else if (mins >= OFFLINE_LEVEL2_MIN) level = 2;
+        else if (mins >= OFFLINE_FIRST_MIN) level = 1;
+        nextState.offlineStartAt = since;
+        if (level > prevLevel) {
+          const msg = buildOfflineNotice(level, { bridgeOk, since, dur, hbTsMs, now });
+          const sent = sendNotice(msg);
+          if (sent.ok) {
+            log('已发断线通报', 'level=' + level, JSON.stringify(msg));
+            nextState.offlineNoticeLevel = level;
+            nextState.offlineNoticeCount = Number(st.offlineNoticeCount || 0) + 1;
+            nextState.lastOfflineNoticeAt = now;
+            nextState.lastOfflineNoticeTs = hbTsMs;
+            nextState.lastOfflineNoticeBridge = bridgeOk;
+          }
+        } else {
+          log('掉线状态持续时间', fmtDuration(dur), 'bridge=' + (bridgeOk ? 'true' : 'false'), '已发通报等级=', prevLevel, '本轮不重复发');
+        }
+      }
+    } else {
+      log('本轮心跳读不到，暂时不做断线判断');
+    }
+    try { fs.writeFileSync(STATE_FILE, JSON.stringify(nextState, null, 2)); } catch (e) { log('state 写入失败', e.message); }
     log('自动接管已关闭且未手动强制接管，本轮不连 IM（消息留给本地桥接）');
-    try { fs.writeFileSync(STATE_FILE, JSON.stringify(Object.assign({}, st, { updated: new Date().toISOString(), hostAlive, forceCloudUntil: 0 }), null, 2)); } catch (e) {}
     process.exit(0);
   }
 
@@ -219,16 +316,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     lastKey = c.syncKey;
   }
   await sleep(Math.max(2000, COLLECT_MS - 4000 * 6));
-
-  // 窗口断开的预告：连上 IM 先喊一条，再走正常流程
-  if (dieNotice) {
-    try {
-      await c.sendText(USER_IM_ID, '⚠️ 云主机窗口断了：超过 15 分钟没心跳，我现在是 GitHub 备用通道。多半是每小时任务窗口结束，不一定 token 失效。文字能收发，发图/视频/点歌/看电脑这些做不了。云端恢复后自动交还。');
-      log('已发「窗口断开」预告');
-      st.lastDieNotice = Date.now();
-    } catch (e) { log('预告发送失败', e.message); }
-    await sleep(1500);
-  }
 
   const nowSec = Math.floor(Date.now() / 1000);
   const withinWindow = (x) => {
