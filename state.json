@@ -1,16 +1,16 @@
 {
   "imSyncKey": 18035,
-  "updated": "2026-12-31T22:14:45.309Z",
+  "updated": "2026-12-31T22:29:13.770Z",
   "got": 0,
   "ripe": 0,
-  "hostAlive": false,
+  "hostAlive": true,
   "forceCloudUntil": 0,
   "lastDieNotice": 1797904490717,
-  "offlineStartAt": 1798753277000,
-  "offlineNoticeLevel": 1,
+  "offlineStartAt": 0,
+  "offlineNoticeLevel": 0,
   "offlineNoticeCount": 5,
   "lastOfflineNoticeAt": 1798755285309,
   "lastOfflineNoticeTs": 1798753277000,
   "lastOfflineNoticeBridge": true,
-  "lastOfflineRecoveredAt": 1798665748005
+  "lastOfflineRecoveredAt": 1798756153770
 }
